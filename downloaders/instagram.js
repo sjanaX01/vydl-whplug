@@ -1,7 +1,8 @@
 /**
- * downloaders/instagram.js
+ * instagram-downloader.js
  *
- * Direct JS port of the Python Instagram downloader.
+ * Unified Instagram downloader — handles BOTH photos and videos.
+ * Auto-detects content type and returns the appropriate file object.
  * Uses Instagram's internal GraphQL API — no yt-dlp, no third-party deps.
  *
  * ⚠️  doc_id "10015901848480474" changes every 2-4 weeks.
@@ -78,26 +79,60 @@ function request(urlStr, { method = 'GET', headers = {}, body = null } = {}) {
 // ─── STEP 1: EXTRACT SHORTCODE FROM URL ──────────────────────────────────────
 
 /**
+ * Strip invisible Unicode chars that WhatsApp and other messaging apps
+ * inject into message text (zero-width spaces, RTL/LTR marks, etc.).
+ */
+function stripInvisibleChars(str) {
+    return str.replace(/[\u200B-\u200F\u202A-\u202E\uFEFF\u00AD\u2060\u061C\u2066-\u2069\u200D]/g, '');
+}
+
+/**
  * Pulls the shortcode out of any Instagram reel/post URL.
+ * Handles messy URLs from WhatsApp (invisible chars, query params, etc.)
+ *
  * e.g. https://www.instagram.com/reel/ABC123xyz/ → "ABC123xyz"
+ *      https://www.instagram.com/p/ABC123xyz/    → "ABC123xyz"
+ *      https://www.instagram.com/reel/ABC123xyz/?igsh=... → "ABC123xyz"
  */
 function extractShortcode(url) {
-    try {
-        const parsed = new URL(url);
-        const parts  = parsed.pathname.replace(/^\/|\/$/g, '').split('/');
+    // 1. Clean invisible characters first
+    const cleanUrl = stripInvisibleChars(url).trim();
+    console.log(`[Instagram] Extracting shortcode from: ${cleanUrl}`);
 
+    // 2. Try with proper URL parsing first
+    try {
+        const parsed = new URL(cleanUrl);
+        // pathname e.g. "/reel/DYC4iEXjYDY/" or "/p/ABC123/"
+        const parts  = parsed.pathname.replace(/^\/|\/$/g, '').split('/');
+        console.log(`[Instagram] URL path parts: ${JSON.stringify(parts)}`);
+
+        // Direct match: /reel/CODE or /p/CODE
         if (parts.length > 1 && ['p', 'reel', 'reels', 'tv'].includes(parts[0])) {
             return parts[1];
         }
-    } catch (_) { /* bad URL */ }
 
-    const match = url.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
-    return match ? match[1] : null;
+        // Some URLs may have a username prefix: /username/reel/CODE
+        if (parts.length > 2 && ['p', 'reel', 'reels', 'tv'].includes(parts[1])) {
+            return parts[2];
+        }
+    } catch (e) {
+        console.log(`[Instagram] URL parse failed: ${e.message}, trying regex fallback`);
+    }
+
+    // 3. Regex fallback — works even if URL parsing fails
+    const match = cleanUrl.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
+    if (match) return match[1];
+
+    // 4. Last resort — try to find anything that looks like a shortcode in the raw input
+    const rawMatch = url.match(/\/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
+    if (rawMatch) return rawMatch[1];
+
+    return null;
 }
 
-// ─── STEP 2: FETCH REEL METADATA VIA GRAPHQL ─────────────────────────────────
+// ─── STEP 2: FETCH POST METADATA VIA GRAPHQL ─────────────────────────────────
 
-async function getReelData(shortcode) {
+async function getPostData(shortcode) {
     // 2a. Hit the homepage to grab the LSD token (anti-CSRF)
     const homeResp = await request('https://www.instagram.com/', {
         method : 'GET',
@@ -107,10 +142,10 @@ async function getReelData(shortcode) {
         },
     });
 
-    const lsdMatch = homeResp.text().match(/"LSD",\[\],\{"token":"([^"]+)"\}/);
+    const lsdMatch = homeResp.text().match(/"LSD",\[\],\{\"token\":\"([^\"]+)\"\}/);
     const lsdToken = lsdMatch ? lsdMatch[1] : 'AVqbxe3J_YA'; // fallback
 
-    // 2b. Build the GraphQL payload (same as Python's urllib.parse.quote dance)
+    // 2b. Build the GraphQL payload
     const params = new URLSearchParams({
         variables: JSON.stringify({ shortcode }),
         doc_id   : DOC_ID,
@@ -141,41 +176,66 @@ async function getReelData(shortcode) {
     const data  = gqlResp.json();
     const media = data?.data?.xdt_shortcode_media;
 
-    if (!media)          throw new Error('Media not found. Post may be private or deleted.');
-    if (!media.is_video) throw new Error('This Instagram post is not a video/reel.');
-
-    // Pick highest-resolution version (same logic as Python's max(..., key=...))
-    let videoUrl;
-    const versions = media.video_versions ?? [];
-    if (versions.length > 0) {
-        const best = versions.reduce((a, b) =>
-            (a.width * a.height) >= (b.width * b.height) ? a : b
-        );
-        videoUrl = best.url;
-    } else {
-        videoUrl = media.video_url;
+    if (!media) {
+        throw new Error('Media not found. Post may be private or deleted.');
     }
 
-    if (!videoUrl) throw new Error('No video URL found in GraphQL response.');
+    // ─── AUTO-DETECT: VIDEO OR IMAGE ─────────────────────────────────────────
+    const isVideo = media.is_video === true;
+
+    let downloadUrl;
+    let contentType;
+    let extension;
+
+    if (isVideo) {
+        // ─── VIDEO: Pick highest-resolution version ──────────────────────────
+        const versions = media.video_versions ?? [];
+        if (versions.length > 0) {
+            const best = versions.reduce((a, b) =>
+                (a.width * a.height) >= (b.width * b.height) ? a : b
+            );
+            downloadUrl = best.url;
+        } else {
+            downloadUrl = media.video_url;
+        }
+        contentType = 'video/mp4';
+        extension   = 'mp4';
+
+        if (!downloadUrl) {
+            throw new Error('No video URL found in GraphQL response.');
+        }
+    } else {
+        // ─── IMAGE: Get display URL ──────────────────────────────────────────
+        downloadUrl = media.display_url || media.display_src;
+        contentType = 'image/jpeg'; // default, will verify from headers during download
+        extension   = 'jpg';        // default, will verify from headers during download
+
+        if (!downloadUrl) {
+            throw new Error('No image URL found in GraphQL response.');
+        }
+    }
 
     return {
-        videoUrl,
+        downloadUrl,
+        contentType,
+        extension,
+        isVideo,
         title    : media.edge_media_to_caption?.edges?.[0]?.node?.text ?? '',
         username : media.owner?.username ?? 'unknown',
         viewCount: media.video_view_count ?? 0,
-        duration : media.video_duration  ?? 0,
-        width    : media.dimensions?.width  ?? 0,
+        duration : media.video_duration ?? 0,
+        width    : media.dimensions?.width ?? 0,
         height   : media.dimensions?.height ?? 0,
         thumbnail: media.thumbnail_src ?? '',
         shortcode,
     };
 }
 
-// ─── STEP 3: DOWNLOAD VIDEO TO A TEMP FILE ───────────────────────────────────
+// ─── STEP 3: DOWNLOAD FILE TO A TEMP FILE ────────────────────────────────────
 
-function downloadToFile(videoUrl, destPath) {
+function downloadToFile(downloadUrl, destPath, isVideo = true) {
     return new Promise((resolve, reject) => {
-        const parsed  = new URL(videoUrl);
+        const parsed  = new URL(downloadUrl);
         const lib     = parsed.protocol === 'https:' ? https : http;
 
         const options = {
@@ -188,21 +248,36 @@ function downloadToFile(videoUrl, destPath) {
         const req = lib.request(options, (res) => {
             // Follow redirects (Instagram CDN sometimes redirects)
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return downloadToFile(res.headers.location, destPath)
+                return downloadToFile(res.headers.location, destPath, isVideo)
                     .then(resolve).catch(reject);
             }
 
             if (res.statusCode !== 200) {
-                return reject(new Error(`Video download failed: HTTP ${res.statusCode}`));
+                return reject(new Error(`Download failed: HTTP ${res.statusCode}`));
             }
 
             const total      = parseInt(res.headers['content-length'] ?? '0', 10);
             let   downloaded = 0;
             const file       = fs.createWriteStream(destPath);
 
+            // For images, detect actual content type from response headers
+            let detectedContentType = res.headers['content-type'] || '';
+            let detectedExtension   = null;
+
+            if (!isVideo && detectedContentType) {
+                if (detectedContentType.includes('jpeg') || detectedContentType.includes('jpg')) {
+                    detectedExtension = 'jpg';
+                } else if (detectedContentType.includes('png')) {
+                    detectedExtension = 'png';
+                } else if (detectedContentType.includes('webp')) {
+                    detectedExtension = 'webp';
+                }
+            }
+
             res.on('data', (chunk) => {
                 downloaded += chunk.length;
-                if (total > 0) {
+                if (total > 0 && isVideo) {
+                    // Progress bar for videos (images are usually fast)
                     const pct    = ((downloaded / total) * 100).toFixed(1);
                     const filled = Math.floor(30 * downloaded / total);
                     const bar    = '█'.repeat(filled) + '░'.repeat(30 - filled);
@@ -212,8 +287,8 @@ function downloadToFile(videoUrl, destPath) {
 
             res.pipe(file);
             file.on('finish', () => {
-                process.stdout.write('\n');
-                file.close(() => resolve(destPath));
+                if (isVideo) process.stdout.write('\n');
+                file.close(() => resolve({ destPath, detectedContentType, detectedExtension }));
             });
             file.on('error', reject);
         });
@@ -223,56 +298,92 @@ function downloadToFile(videoUrl, destPath) {
     });
 }
 
-// ─── PUBLIC API (called by downloader.js) ────────────────────────────────────
-
 /**
- * Full pipeline: URL → shortcode → GraphQL → download → return Buffer
+ * Unified downloader: URL → shortcode → GraphQL → auto-detect → download → return file object
  *
- * @param {string} url  Instagram reel/post URL
+ * Automatically detects whether the Instagram post is a photo or video and
+ * returns the appropriate file object with buffer, mimetype, filename, and metadata.
+ *
+ * @param {string} url  Instagram post URL (photo or video/reel)
  * @returns {Promise<{ buffer: Buffer, mimetype: string, filename: string, meta: object }>}
  */
-async function downloadInstagramReel(url) {
+async function downloadInstagramMedia(url) {
     const shortcode = extractShortcode(url);
     if (!shortcode) throw new Error(`Could not extract shortcode from URL: ${url}`);
 
     console.log(`[Instagram] Shortcode: ${shortcode}`);
 
-    const meta    = await getReelData(shortcode);
-    const tmpPath = path.join(os.tmpdir(), `ig_${shortcode}_${Date.now()}.mp4`);
+    const meta    = await getPostData(shortcode);
+    const isVideo = meta.isVideo;
 
-    console.log(`[Instagram] Downloading: ${meta.videoUrl.slice(0, 80)}...`);
-    await downloadToFile(meta.videoUrl, tmpPath);
+    console.log(`[Instagram] Type: ${isVideo ? 'VIDEO' : 'IMAGE'}`);
+    console.log(`[Instagram] Downloading: ${meta.downloadUrl.slice(0, 80)}...`);
+
+    const tmpPath = path.join(os.tmpdir(), `ig_${shortcode}_${Date.now()}.${meta.extension}`);
+
+    const { detectedContentType, detectedExtension } = await downloadToFile(
+        meta.downloadUrl, tmpPath, isVideo
+    );
+
+    // For images: use detected extension/content-type from HTTP headers if available
+    const finalExtension   = detectedExtension || meta.extension;
+    const finalContentType = detectedContentType || meta.contentType;
 
     const buffer = fs.readFileSync(tmpPath);
     fs.unlinkSync(tmpPath); // cleanup temp file
 
-    console.log(`[Instagram] Done — ${Math.floor(buffer.length / 1024)} KB`);
+    console.log(`[Instagram] Done — ${Math.floor(buffer.length / 1024)} KB (${finalContentType})`);
 
     return {
         buffer,
-        mimetype: 'video/mp4',
-        filename: `${shortcode}.mp4`,
-        meta,
+        mimetype: finalContentType,
+        filename: `${shortcode}.${finalExtension}`,
+        meta: {
+            ...meta,
+            fileSize: buffer.length,
+        },
     };
 }
 
-module.exports = { downloadInstagramReel, extractShortcode };
 
-// async function test() {
-//     try {
-//         const result = await downloadInstagramReel(
-//             "https://www.instagram.com/reels/DVagywjAbjl/"
-//         );
+// ─── EXPORTS ─────────────────────────────────────────────────────────────────
 
-//         console.log(result);
+module.exports = {
+    downloadInstagramMedia,
+    extractShortcode,
+    getPostData,
+};
 
-//         // save file
-//         require('fs').writeFileSync(result.filename, result.buffer);
+// ─── CLI / STANDALONE TEST ───────────────────────────────────────────────────
 
-//         console.log("Video downloaded");
-//     } catch (err) {
-//         console.error(err);
+// if (require.main === module) {
+//     const targetUrl = process.argv[2];
+//     if (!targetUrl) {
+//         console.log('Usage: node instagram-downloader.js <instagram_url>');
+//         console.log('Example: node instagram-downloader.js "https://www.instagram.com/p/DYMXYF1iEnF/"');
+//         console.log('         node instagram-downloader.js "https://www.instagram.com/reel/DVagywjAbjl/"');
+//         process.exit(1);
 //     }
-// }
 
-// test();
+//     (async () => {
+//         try {
+//             const result = await downloadInstagramMedia(targetUrl);
+
+//             console.log('\n=== DOWNLOAD RESULT ===');
+//             console.log(`Filename: ${result.filename}`);
+//             console.log(`Mimetype: ${result.mimetype}`);
+//             console.log(`Size:     ${(result.meta.fileSize / 1024).toFixed(1)} KB`);
+//             console.log(`Type:     ${result.meta.isVideo ? 'Video' : 'Image'}`);
+//             console.log(`User:     ${result.meta.username}`);
+//             console.log(`Title:    ${result.meta.title.slice(0, 60)}${result.meta.title.length > 60 ? '...' : ''}`);
+
+//             // Save to file for testing
+//             const outPath = path.join(process.cwd(), result.filename);
+//             fs.writeFileSync(outPath, result.buffer);
+//             console.log(`\n✓ Saved to: ${outPath}`);
+//         } catch (err) {
+//             console.error('\n✗ Error:', err.message);
+//             process.exit(1);
+//         }
+//     })();
+// }
