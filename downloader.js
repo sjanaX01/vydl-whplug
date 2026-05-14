@@ -1,60 +1,35 @@
 const { baseDownloader } = require("./downloaders/basedownloader");
 const { basePhotoDownloader } = require("./downloaders/basephotodownloader");
 const { downloadInstagramMedia } = require("./downloaders/instagram");
-
-const PLATFORM_PATTERNS = {
-  instagram: [
-    /instagram\.com\/(reels?|p|tv)\/[\w-]+/i,
-    /instagr\.am\/p\/[\w-]+/i,
-  ],
-  facebook: [
-    /facebook\.com\/(reel|watch|videos?)\/[\w-]+/i,
-    /facebook\.com\/share\/[vr]\/[\w-]+/i,
-    /facebook\.com\/watch\/?\\?v=\d+/i,
-    /fb\.watch\/[\w-]+/i,
-  ],
-  youtube: [
-    /youtube\.com\/shorts\/[\w-]+/i,
-    /youtube\.com\/watch\?v=[\w-]+/i,
-    /m\.youtube\.com\/watch\?v=[\w-]+/i,
-    /youtu\.be\/[\w-]+/i,
-  ],
-  tiktok: [
-    /tiktok\.com\/@[\w.]+\/video\/\d+/i,
-    /vm\.tiktok\.com\/[\w-]+/i,
-  ],
-  x: [
-    /twitter\.com\/\w+\/status\/\d+/i,
-    /x\.com\/\w+\/status\/\d+/i,
-  ],
-  snapchat: [
-    /snapchat\.com\/spotlight\/[\w-]+/i,
-  ],
-};
+const { PlatformDetector } = require("./platform");
 
 const IMAGE_EXT = /\.(jpg|jpeg|png|webp|gif|bmp|tiff|svg)(?:$|[?#])/i;
 
+function detectPlatform(url) {
+  const detector = new PlatformDetector();
+  return detector.detect(url);
+}
 
-function detectPlatform(text) {
-  for (const [platform, patterns] of Object.entries(PLATFORM_PATTERNS)) {
-        if (patterns.some((p) => p.test(text))) return platform;
-  }
-  return null;
+function detectUrl(text) {
+  const urlRegex = /https?:\/\/[^\s<>'"]+/gi;
+  const match = text.match(urlRegex);
+  return match ? match[0] : null;
 }
 
 function isSocialMediaURL(text) {
-  return detectPlatform(text) !== null;
+  const url = detectUrl(text);
+  if (!url) {
+    console.log("url is not detected");
+    return null;
+  }
+  return detectPlatform(url);
 }
 
-function extractURL(text) {
-    const match = text.match(/(https?:\/\/[^\s]+)/);
-    return match ? match[1] : null;
-}
 async function downloadMedia(messageBody, platform) {
-  const url = extractURL(messageBody);
+  const url = detectUrl(messageBody);
   if (!url) return null;
 
-  if (platform === "instagram") {
+  if (platform === "Instagram") {
     const result = await downloadInstagramMedia(url);
     return { ...result, platform };
   }
@@ -64,7 +39,6 @@ async function downloadMedia(messageBody, platform) {
   return { ...result, platform };
 }
 
-module.exports = { isSocialMediaURL, detectPlatform, extractURL, downloadMedia };
-
+module.exports = { isSocialMediaURL, detectPlatform, detectUrl, downloadMedia };
 
 

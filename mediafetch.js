@@ -1,6 +1,18 @@
-const fetch = require("node-fetch");
+const fetchImpl = global.fetch ? global.fetch.bind(global) : require("node-fetch");
 
-const BASE = "http://localhost:8000";
+const BASE = process.env.VIDEO_BACKEND_BASE || "http://localhost:8000";
+const DEFAULT_REQUEST_TIMEOUT_MS = 45000;
+const WAIT_REQUEST_TIMEOUT_PADDING_MS = 30000;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function guessMimeType(ext) {
   const normalized = String(ext || "")
@@ -13,15 +25,16 @@ function guessMimeType(ext) {
   return "video/mp4";
 }
 
-// ── Long-poll with auto-retry ─────────────────────────────────────────────────
-async function waitUntilDone(job_id, { timeout = 300, maxRetries = 10 } = {}) {
+async function waitUntilDone(job_id, { timeout = 300, maxRetries = 20 } = {}) {
   let attempt = 0;
 
   while (true) {
     console.log(`Polling... (attempt ${++attempt})`);
 
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${BASE}/api/video/${job_id}/wait?timeout=${timeout}`,
+      {},
+      (timeout * 1000) + WAIT_REQUEST_TIMEOUT_PADDING_MS,
     );
 
     // Job done or failed
@@ -36,7 +49,7 @@ async function waitUntilDone(job_id, { timeout = 300, maxRetries = 10 } = {}) {
       console.log(
         `Status: ${data.status}, position: ${data.position} — retrying...`,
       );
-      await new Promise(r => setTimeout(r, 2000)); // 2s breathing room
+      await new Promise(r => setTimeout(r, 2000)); 
       continue;
     }
 
@@ -45,6 +58,7 @@ async function waitUntilDone(job_id, { timeout = 300, maxRetries = 10 } = {}) {
       if (attempt >= maxRetries)
         throw new Error(`Timed out after ${maxRetries} attempts.`);
       console.log("Server timeout — re-polling...");
+      await new Promise((r) => setTimeout(r, 2000));
       continue;
     }
 
@@ -68,7 +82,7 @@ async function waitUntilDone(job_id, { timeout = 300, maxRetries = 10 } = {}) {
 async function downloadVideo(url) {
   // Step 1: Submit
   console.log("Submitting job...");
-  const submitRes = await fetch(`${BASE}/api/video?background=true`, {
+  const submitRes = await fetchWithTimeout(`${BASE}/api/video?background=true`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url }),
@@ -91,7 +105,7 @@ async function downloadVideo(url) {
 
   // Step 3: Download file
   console.log("Downloading file...");
-  const fileRes = await fetch(`${BASE}/api/video/${job_id}/file`);
+  const fileRes = await fetchWithTimeout(`${BASE}/api/video/${job_id}/file`);
 
   if (!fileRes.ok) {
     throw new Error(`Download failed — HTTP ${fileRes.status}`);
